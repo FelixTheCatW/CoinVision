@@ -1,27 +1,13 @@
 namespace CoinVision.DateApi.Services;
 
 /// <summary>
-/// The numpy/scipy primitives `coinvision.localize` leans on, ported one to one: PIL's luminance,
-/// its bilinear resize, scipy's reflect-mode gaussian, numpy's percentile with linear interpolation
-/// and numpy's gradient (central differences inside, one-sided at the border).
+/// The numpy/scipy primitives `coinvision.localize` leans on, ported one to one: PIL's bilinear
+/// resize, scipy's reflect-mode gaussian, numpy's percentile with linear interpolation and numpy's
+/// gradient (central differences inside, one-sided at the border).
 /// Everything is float32 like the Python side; the point is that the C# circles and crops match.
 /// </summary>
 public static class ImageOps
 {
-    /// <summary>PIL "L": ITU-R 601-2 luma on 8-bit channels, then scaled to [0, 1].</summary>
-    public static float[] ToGray(byte[] rgba, int width, int height)
-    {
-        var gray = new float[width * height];
-        for (var index = 0; index < gray.Length; index++)
-        {
-            var offset = index * 4;
-            var luma = (rgba[offset] * 299 + rgba[offset + 1] * 587 + rgba[offset + 2] * 114) / 1000;
-            gray[index] = luma / 255f;
-        }
-
-        return gray;
-    }
-
     /// <summary>PIL bilinear resize: destination centres map through (i + 0.5) * scale - 0.5.</summary>
     public static float[] ResizeBilinear(float[] source, int width, int height, int targetWidth,
                                          int targetHeight)
@@ -173,51 +159,6 @@ public static class ImageOps
         }
 
         return values;
-    }
-
-    /// <summary>Keys cubic with a = -0.5, the filter PIL calls BICUBIC; outside the array is fill 0.</summary>
-    public static double Cubic(float[] source, int width, int height, double x, double y)
-    {
-        var x0 = (int)Math.Floor(x);
-        var y0 = (int)Math.Floor(y);
-        var sum = 0.0;
-        for (var j = -1; j <= 2; j++)
-        {
-            var wy = Keys(y - (y0 + j));
-            if (wy == 0.0)
-            {
-                continue;
-            }
-
-            for (var i = -1; i <= 2; i++)
-            {
-                var wx = Keys(x - (x0 + i));
-                if (wx == 0.0)
-                {
-                    continue;
-                }
-
-                sum += wx * wy * Pixel(source, width, height, x0 + i, y0 + j);
-            }
-        }
-
-        return sum;
-    }
-
-    private static double Keys(double distance)
-    {
-        var x = Math.Abs(distance);
-        if (x <= 1.0)
-        {
-            return (1.5 * x - 2.5) * x * x + 1.0;
-        }
-
-        if (x < 2.0)
-        {
-            return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
-        }
-
-        return 0.0;
     }
 
     private static double Pixel(float[] source, int width, int height, int x, int y)
