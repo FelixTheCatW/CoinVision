@@ -1,0 +1,12 @@
+# The photo set of the demo package: what goes in, under which name, and what the
+# pipeline must answer for it. scripts/package_demo.py reads this file and refuses
+# to build an archive whose own photos it cannot verify.
+#
+#   source                                    package name                 expected
+# tab separated; expected is a year, or "-" for "no date here" (hasDate false, year null).
+data/source/646c51902e7e293b0787acb6-1-1832.jpg	dated_1832_two_coins.jpg	1832
+data/source/6478bb563e35ccdaf1297ac1-1-1831.webp	dated_1831.webp	1831
+data/source/646c519b2e7e293b0787ad32-1-1833.jpg	dated_1833.jpg	1833
+data/source/647b56987227dccad4eafe7f-1-1837.jpg	dated_1837.jpg	1837
+data/nodate/second_face/646c51902e7e293b0787acb6-1-1832_a.png	no_date_obverse.png	-
+data/nodate/degraded/64a5acd2330832a0c2dfa41e-1-1831_b1.png	no_date_tiny.png	-
