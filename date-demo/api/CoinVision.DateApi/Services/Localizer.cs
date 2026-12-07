@@ -414,7 +414,7 @@ public sealed class Localizer
         using (var canvas = new SKCanvas(crop))
         {
             canvas.Clear(SKColors.Black);
-            canvas.Concat(ref inverse);
+            canvas.Concat(inverse);
             // The ranker learned each source under its own filter: arc windows bicubic, detector
             // quads bilinear, because the two training caches were built by different scripts.
             // Cropping everything one way is a train/serve mismatch worth about 1.7 pp.

@@ -240,7 +240,7 @@ public sealed class DatePipeline(Localizer localizer, WindowScorer scorer, DateD
                                                 SKAlphaType.Unpremul));
         using var canvas = new SKCanvas(copy);
         canvas.Clear(SKColors.Black);
-        canvas.DrawBitmap(source, 0, 0);
+        canvas.DrawBitmap(source, 0, 0, new SKSamplingOptions(SKFilterMode.Nearest));
         return copy;
     }
 
@@ -374,7 +374,7 @@ public sealed class DatePipeline(Localizer localizer, WindowScorer scorer, DateD
                 canvas.DrawCircle(cx, cy, radius, badgeEdge);
                 using var number = new SKPaint { Color = SKColors.White, IsAntialias = true };
                 var digits = (rank + 1).ToString();
-                canvas.DrawText(digits, cx - small.MeasureText(digits) / 2f, cy + 5f, small, number);
+                canvas.DrawText(digits, cx - small.MeasureText(digits) / 2f, cy + 5f, SKTextAlign.Left, small, number);
             }
 
             // The coins themselves, drawn last so the outline stays on top.
@@ -437,7 +437,7 @@ public sealed class DatePipeline(Localizer localizer, WindowScorer scorer, DateD
         canvas.DrawRoundRect(new SKRect(left, top, left + boxWidth, top + boxHeight), 6, 6, background);
 
         using var header = new SKPaint { Color = new SKColor(255, 170, 235), IsAntialias = true };
-        canvas.DrawText("что выбрал ранкер", left + 9f, top + 16f, font, header);
+        canvas.DrawText("что выбрал ранкер", left + 9f, top + 16f, SKTextAlign.Left, font, header);
 
         for (var rank = 0; rank < rows; rank++)
         {
@@ -456,21 +456,22 @@ public sealed class DatePipeline(Localizer localizer, WindowScorer scorer, DateD
             var origin = windows[index].Source == "detector" ? "дет" : "кол";
             var size = $"{windows[index].ArcSpan:F0}x{windows[index].RadialSpan:F0}";
             canvas.DrawText($"{rank + 1}  {scores[index]:F3}  {origin}  {size}",
-                            left + 24f, y, font, row);
+                            left + 24f, y, SKTextAlign.Left, font, row);
         }
     }
 
     private static void DrawQuad(SKCanvas canvas, Window window, double scale, SKPaint paint)
     {
-        using var path = new SKPath();
+        using var builder = new SKPathBuilder();
         var corners = WindowCorners(window);
-        path.MoveTo((float)(corners[0].X * scale), (float)(corners[0].Y * scale));
+        builder.MoveTo((float)(corners[0].X * scale), (float)(corners[0].Y * scale));
         for (var index = 1; index < corners.Count; index++)
         {
-            path.LineTo((float)(corners[index].X * scale), (float)(corners[index].Y * scale));
+            builder.LineTo((float)(corners[index].X * scale), (float)(corners[index].Y * scale));
         }
 
-        path.Close();
+        builder.Close();
+        using var path = builder.Detach();
         canvas.DrawPath(path, paint);
     }
 
@@ -527,7 +528,7 @@ public sealed class DatePipeline(Localizer localizer, WindowScorer scorer, DateD
             }
 
             text.Color = new SKColor(235, 235, 245);
-            canvas.DrawText(rows[row], left + 28f, y, font, text);
+            canvas.DrawText(rows[row], left + 28f, y, SKTextAlign.Left, font, text);
         }
     }
 
