@@ -218,7 +218,7 @@ def run(
     scorer,
     detector=None,
     meta: dict | None = None,
-    threshold: float = 0.1,
+    threshold: float = 0.9,
     max_coins: int = 2,
     top_k_detector: int = 3,
 ) -> Answer:
@@ -248,7 +248,8 @@ def run(
     best = max(candidates, key=lambda item: item.score) if candidates else None
     score = best.score if best else 0.0
     return Answer(
-        # nothing to crop is the only refusal the pipeline can justify without labelled negatives
+        # The ranker was trained with dateless frames among its negatives, so a low top score is a
+        # measured "no"; before that class existed this line could only ever refuse an empty frame.
         has_date=bool(best) and score >= threshold,
         score=score,
         threshold=threshold,

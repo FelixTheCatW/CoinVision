@@ -7,8 +7,12 @@ exactly what a few hundred boxes can teach.
 
   cache   render every window of every annotated photo, labelled by how much of the year quad falls
           inside it (`containment`); IoU is not used - it divides by the union, so it punishes a
-          window for being wider than the year, which is what a reading crop is allowed to be
-  train   a small CNN over those crops, listing-grouped folds, recall@1/@5 at containment 0.9/0.5
+          window for being wider than the year, which is what a reading crop is allowed to be.
+          Frames with no date at all (`data/nodate/labels.csv`) enter the same cache: a whole frame
+          keeps the windows the shipped ranker scores highest plus a random few, all containment 0
+  train   a small CNN over those crops, group-folded (a frame sits in its source photo's fold),
+          recall@1/@5 at containment 0.9/0.5 on the dated photos, plus the share of dateless
+          photos the model refuses at a cut taken from the training negatives
 
 `--kinds engraved` is the default: the year on an NGC slab is printed on the label, outside the
 coin the sweep looks at, so slabs are out of scope until a label proposal exists.
@@ -16,12 +20,14 @@ coin the sweep looks at, so slabs are out of scope until a label proposal exists
     uv run python scripts/window_scorer.py cache
     uv run python scripts/window_scorer.py train --folds 5
 
-The cache lives next to the annotations and is ~0.6 GiB; `data/` is git-ignored.
+The cache lives next to the annotations, is a few GiB with the refusal frames in it, and `data/` is
+git-ignored.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 from collections import Counter, defaultdict
@@ -55,14 +61,14 @@ CROP_SIZE = (160, 80)
 CONTAINMENT_TIGHT = 0.9
 CONTAINMENT_LOOSE = 0.5
 CONTAINMENT_SAMPLES = (32, 16)
-# p(whole year inside the top window) above which the pipeline answers "there is a date". 0.5 was
-# the right cut for the 250-photo model, whose negatives reached 0.87 and whose positives sat at
-# 0.95; the 1637-photo model ranks better but scores lower, so nothing but its own scale fits it.
-# Measured over 1747 annotated photos: 0.10 passes 97.1% of them with 89.7% of the passes right,
-# against 88.8% / 94.3% at 0.5 - and the ceiling of the grid is 91.7%, so precision cannot go much
-# higher than that. Exported into the metadata, so the consumer reads the operating point from the
-# model instead of carrying a constant of its own.
-VERDICT_THRESHOLD = 0.10
+# p(whole year inside the top window) above which the pipeline answers "there is a date". The cut is
+# now an operating point on measured negatives, not a guess: with the refusal class trained in, one
+# shared cut of 0.88 gives recall 0.944 and refusal 0.940, 0.95 gives 0.927 / 0.968 (5 folds, ten
+# epochs; see data/annotations/window_scorer_refusal_cuts.json). 0.90 sits between them, keeping a
+# bit more recall. Before the negatives existed the cut was 0.10, which no candidate fell below, so
+# a dateless frame was always answered "yes". Exported into the metadata, so the consumer reads
+# the operating point from the model instead of carrying a constant of its own.
+VERDICT_THRESHOLD = 0.90
 DEFAULT_CACHE = "data/annotations/windows_cache.npz"
 
 
@@ -127,6 +133,89 @@ def annotation_kinds(annotations: str | Path) -> dict[str, str]:
     return kinds
 
 
+def sweep_crops(
+    image: Image.Image, max_coins: int
+) -> tuple[list[np.ndarray], list[DateCandidate]]:
+    """Every window of the ring sweep, cropped the way the cache stores them."""
+    windows = [
+        window
+        for circle in detect_coins(to_gray(image), max_coins=max_coins)
+        for window in ring_windows(circle, arc_degrees=SWEEP_ARC,
+                                   step_degrees=SWEEP_STEP, bands=SWEEP_BANDS)
+    ]
+    crops = [np.asarray(crop_upright(image, window, size=CROP_SIZE, margin=0.0), dtype=np.uint8)
+             for window in windows]
+    return crops, windows
+
+
+def score_crops(session, crops: Sequence[np.ndarray]) -> np.ndarray:
+    """p(date) for a handful of crops, in one batch - the shipped ranker, not the one being fit."""
+    batch = np.stack([np.asarray(crop, dtype=np.float32) for crop in crops]) / 255.0
+    logits = session.run(None, {"windows": batch.transpose(0, 3, 1, 2)})[0].reshape(-1)
+    return (1.0 / (1.0 + np.exp(-logits.astype(np.float64)))).astype(np.float32)
+
+
+def negative_photos(args: argparse.Namespace, kinds_of_image: dict[str, str]):
+    """Frames that carry no date, and the windows a serving run would score on them.
+
+    Two shapes come in. A frame is a whole photo with no date (the other coin's face, or the same
+    photo shrunk until the year stops being readable): it goes through the same sweep as a dated
+    photo, and every window is labelled negative - containment is 0 by definition, because there is
+    no year anywhere in the frame. A hard window is already a 160x80 crop the ranker scored ~1.0
+    on without overlapping the year, so it enters as a single candidate and never as a photo.
+
+    Keeping every window would triple the cache for no gain: the windows that matter are the ones
+    the current ranker already believes, plus a random few so the photo is not represented only by
+    its hardest crops.
+    """
+    import onnxruntime as ort
+
+    session = None
+    added: Counter[str] = Counter()
+    skipped: Counter[str] = Counter()
+    with Path(args.negatives).open(newline="", encoding="utf-8") as handle:
+        rows = [row for row in csv.DictReader(handle) if row["label"] == "0"]
+
+    for row in rows:
+        path = Path(row["image"])
+        if not path.is_file():
+            skipped["missing frame"] += 1
+            continue
+        source_image = row["source_image"]
+        group = listing_id(source_image) if source_image else listing_id(path)
+        kind = kinds_of_image.get(source_image, "") or "engraved"
+        if row["source"] == "hard_window":
+            with Image.open(path) as handle:
+                crop = np.asarray(handle.convert("RGB"), dtype=np.uint8)
+            if crop.shape[:2] != (CROP_SIZE[1], CROP_SIZE[0]):
+                skipped["hard window shape"] += 1
+                continue
+            yield path, group, kind, row["source"], [crop]
+            added["hard_window"] += 1
+            continue
+        with Image.open(path) as handle:
+            image = handle.convert("RGB")
+        crops, _windows = sweep_crops(image, args.max_coins)
+        if not crops:
+            skipped["no windows"] += 1
+            continue
+        if session is None:
+            session = ort.InferenceSession(str(Path(args.scorer)),
+                                           providers=["CPUExecutionProvider"])
+        scores = score_crops(session, crops)
+        order = np.argsort(-scores)
+        take = list(order[: args.negative_top])
+        rest = [int(index) for index in order[args.negative_top:]]
+        if rest and args.negative_random:
+            rng = np.random.default_rng(0)
+            take.extend(rng.choice(rest, size=min(args.negative_random, len(rest)),
+                                   replace=False).tolist())
+        yield path, group, kind, row["source"], [crops[int(index)] for index in take]
+        added[row["source"]] += 1
+
+    print(f"negatives added: {dict(added)}; skipped: {dict(skipped)}")
+
+
 def cmd_cache(args: argparse.Namespace) -> int:
     quads = truth_quads(args.annotations)
     kinds_of_image = annotation_kinds(args.annotations)
@@ -134,38 +223,50 @@ def cmd_cache(args: argparse.Namespace) -> int:
     images = [image for image in quads
               if Path(image).is_file() and kinds_of_image.get(image, "") in wanted]
     missing = len(quads) - len(images)
+
     crops: list[np.ndarray] = []
     overlaps: list[float] = []
     photo_of: list[int] = []
+    photos: list[str] = []  # one path per photo index
+    groups: list[str] = []  # fold key: a frame shares it with the photo it was cut from
+    labels: list[int] = []  # 1 = a photo with a known year, 0 = a frame with no date at all
+    origins: list[str] = []
     years: list[str] = []
     kinds: list[str] = []
     per_photo: list[int] = []
 
+    def keep(path, group, label, origin, year, kind, window_crops, containment_values) -> None:
+        photo = len(photos)
+        for crop, value in zip(window_crops, containment_values, strict=True):
+            crops.append(np.asarray(crop, dtype=np.uint8))
+            overlaps.append(float(value))
+            photo_of.append(photo)
+        photos.append(str(path))
+        groups.append(group)
+        labels.append(label)
+        origins.append(origin)
+        years.append(year)
+        kinds.append(kind)
+        per_photo.append(len(window_crops))
+
     for number, image_path in enumerate(images, start=1):
         with Image.open(image_path) as handle:
             image = handle.convert("RGB")
-        circles = detect_coins(to_gray(image), max_coins=args.max_coins)
-        windows = [
-            window
-            for circle in circles
-            for window in ring_windows(circle, arc_degrees=SWEEP_ARC,
-                                        step_degrees=SWEEP_STEP, bands=SWEEP_BANDS)
-        ]
-        for window in windows:
-            crop = crop_upright(image, window, size=CROP_SIZE, margin=0.0)
-            crops.append(np.asarray(crop, dtype=np.uint8))
-            photo_of.append(number - 1)
-        if windows:
-            best = np.zeros(len(windows), dtype=np.float64)
-            for quad in quads[image_path]:
-                best = np.maximum(best, containment(windows, quad_samples(quad)))
-            overlaps.extend(best.tolist())
-        per_photo.append(len(windows))
-        years.append(Path(image_path).stem.rsplit("-", 1)[-1])
-        kinds.append(kinds_of_image.get(image_path, ""))
+        window_crops, windows = sweep_crops(image, args.max_coins)
+        values = np.zeros(len(windows), dtype=np.float64)
+        for quad in quads[image_path]:
+            if windows:
+                values = np.maximum(values, containment(windows, quad_samples(quad)))
+        keep(image_path, listing_id(image_path), 1, "photo",
+             Path(image_path).stem.rsplit("-", 1)[-1],
+             kinds_of_image.get(image_path, ""), window_crops, values.tolist())
         if number % 25 == 0 or number == len(images):
             print(f"[{number}/{len(images)}] {len(crops)} crops, "
                   f"{np.mean(per_photo):.0f} per photo", flush=True)
+
+    if args.negatives and Path(args.negatives).is_file():
+        for path, group, kind, origin, window_crops in negative_photos(args, kinds_of_image):
+            keep(path, group, 0, origin, "", kind, window_crops, [0.0] * len(window_crops))
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -174,12 +275,19 @@ def cmd_cache(args: argparse.Namespace) -> int:
         crops=np.stack(crops),
         containment=np.asarray(overlaps, dtype=np.float32),
         photo=np.asarray(photo_of, dtype=np.int32),
-        image=np.asarray(images),
+        image=np.asarray(photos),
         year=np.asarray(years),
         kind=np.asarray(kinds),
+        group=np.asarray(groups),
+        label=np.asarray(labels, dtype=np.int8),
+        origin=np.asarray(origins),
     )
-    print(f"{len(crops)} crops from {len(images)} photos ({missing} skipped: missing on disk or "
+    labels_array = np.asarray(labels)
+    print(f"{len(crops)} crops from {len(photos)} photos ({missing} skipped: missing on disk or "
           f"another kind) -> {out}")
+    print(f"photos: {int((labels_array == 1).sum())} with a date, "
+          f"{int((labels_array == 0).sum())} without")
+    print(f"origins: {dict(Counter(origins))}")
     print(f"kinds kept: {dict(Counter(kinds))}")
     print(f"positives (containment >= {CONTAINMENT_TIGHT}): "
           f"{int((np.asarray(overlaps) >= CONTAINMENT_TIGHT).sum())} of {len(crops)}")
@@ -227,6 +335,27 @@ def grouped_folds(years: np.ndarray, images: np.ndarray, folds: int) -> np.ndarr
 # --------------------------------------------------------------------------- training
 
 
+def fold_of_groups(
+    groups: Sequence[str] | np.ndarray, years: np.ndarray, folds: int
+) -> np.ndarray:
+    """One fold per group, and a frame always shares its group with the photo it was cut from.
+
+    `grouped_folds` reads the group out of the file name, which silently stops working for derived
+    frames: ``<stem>_a.png`` parses as its own listing, so an obverse would land in a different fold
+    than the photo it came from - the same coin in train and val, and the refusal rate measured on
+    it would be worthless.
+    """
+    members: dict[str, list[int]] = defaultdict(list)
+    for index, group in enumerate(groups):
+        members[str(group)].append(index)
+    order = sorted(members, key=lambda key: (str(years[members[key][0]]), key))
+    fold_of = np.zeros(len(groups), dtype=np.int64)
+    for position, key in enumerate(order):
+        for index in members[key]:
+            fold_of[index] = position % folds
+    return fold_of
+
+
 def sample_batch(
     photo_ids: np.ndarray,
     positive: np.ndarray,
@@ -249,15 +378,9 @@ def sample_batch(
     return np.asarray(chosen, dtype=np.int64)
 
 
-def evaluate(
-    model: nn.Module,
-    crops: np.ndarray,
-    photo_ids: np.ndarray,
-    containment: np.ndarray,
-    device: torch.device,
-    batch: int = 512,
-) -> dict[str, float]:
-    """Recall of the best-ranked window per photo; `photo_ids` are already 0..n-1."""
+def score_windows(model: nn.Module, crops: np.ndarray, device: torch.device,
+                 batch: int = 512) -> np.ndarray:
+    """The model's logit for every crop, in batches."""
     model.eval()
     scores = np.zeros(len(crops), dtype=np.float32)
     with torch.no_grad():
@@ -265,9 +388,42 @@ def evaluate(
             chunk = torch.from_numpy(crops[start:start + batch]).to(device).float()
             chunk = chunk.permute(0, 3, 1, 2) / 255.0 - 0.5
             scores[start:start + batch] = model(chunk).cpu().numpy()
+    return scores
+
+
+def top_per_photo(scores: np.ndarray, photo_ids: np.ndarray) -> np.ndarray:
+    """The best score each photo reaches - the number a photo-level verdict compares to a cut."""
+    return np.asarray(
+        [scores[photo_ids == photo].max() for photo in np.unique(photo_ids)],
+        dtype=np.float32,
+    )
+
+
+def evaluate(
+    model: nn.Module,
+    crops: np.ndarray,
+    photo_ids: np.ndarray,
+    containment: np.ndarray,
+    device: torch.device,
+    batch: int = 512,
+    label: np.ndarray | None = None,
+    threshold: float | None = None,
+    cuts: tuple[float, ...] = (),
+) -> dict[str, float]:
+    """Recall of the best window per photo, and refusal on the photos that have no date.
+
+    `label` marks the photos without a date. They are counted apart on purpose: folding them into
+    the recall denominator reports a fall in accuracy where the model merely started answering "no"
+    to a frame whose answer is "no". `threshold` is the cut a dateless photo must fall below, and it
+    is measured on the TRAINING negatives - reading it off the validation negatives would be the
+    same mistake as fitting a cut on the test set.
+    """
+    scores = score_windows(model, crops, device, batch)
+    if label is None:
+        label = np.ones(int(photo_ids.max()) + 1 if len(photo_ids) else 0, dtype=np.int8)
 
     order = np.argsort(-scores)
-    top1, top5, random_hit = [], [], []
+    top1, top5, random_hit, top_score, photo_label = [], [], [], [], []
     for photo in np.unique(photo_ids):
         rows = order[photo_ids[order] == photo]
         if not len(rows):
@@ -275,19 +431,42 @@ def evaluate(
         top1.append(float(containment[rows[0]]))
         top5.append(float(containment[rows[:5]].max()))
         random_hit.append(float((containment[rows] >= CONTAINMENT_TIGHT).mean()))
+        top_score.append(float(scores[rows[0]]))
+        photo_label.append(int(label[photo]))
     top1 = np.asarray(top1)
     top5 = np.asarray(top5)
+    top_score = np.asarray(top_score)
+    dated = np.asarray(photo_label) == 1
     possible = top1 >= CONTAINMENT_TIGHT
+    refusal = float("nan")
+    if threshold is not None and (~dated).any():
+        refusal = float((top_score[~dated] < threshold).mean())
+    # A deployed model has ONE cut. These say what that single cut buys on both sides: a cut high
+    # enough to refuse dateless frames also throws away real dates, and the per-fold percentile
+    # hides that trade because each fold gets its own cut.
+    cuts_out: dict[str, float] = {}
+    for cut in cuts:
+        cuts_out[f"recall_onecut@{cut:g}"] = (
+            float(((top1[dated] >= CONTAINMENT_TIGHT) & (top_score[dated] >= cut)).mean())
+            if dated.any() else 0.0)
+        cuts_out[f"refusal_onecut@{cut:g}"] = (
+            float((top_score[~dated] < cut).mean()) if (~dated).any() else float("nan"))
     return {
         "photos": float(len(top1)),
-        "photos_possible": float(possible.sum()),
+        "photos_without_date": float((~dated).sum()),
+        "photos_possible": float((possible & dated).sum()),
         "random@0.9": float(np.mean(random_hit)) if random_hit else 0.0,
-        "recall@1@0.9": float((top1 >= CONTAINMENT_TIGHT).mean()) if len(top1) else 0.0,
-        "recall@1@0.5": float((top1 >= CONTAINMENT_LOOSE).mean()) if len(top1) else 0.0,
-        "recall@5@0.9": float((top5 >= CONTAINMENT_TIGHT).mean()) if len(top5) else 0.0,
-        "recall@5@0.5": float((top5 >= CONTAINMENT_LOOSE).mean()) if len(top5) else 0.0,
-        "recall@1@0.9_of_possible": float(possible[possible].mean()) if possible.any() else 0.0,
-        "median_top1_containment": float(np.median(top1)) if len(top1) else 0.0,
+        "recall@1@0.9": float((top1[dated] >= CONTAINMENT_TIGHT).mean()) if dated.any() else 0.0,
+        "recall@1@0.5": float((top1[dated] >= CONTAINMENT_LOOSE).mean()) if dated.any() else 0.0,
+        "recall@5@0.9": float((top5[dated] >= CONTAINMENT_TIGHT).mean()) if dated.any() else 0.0,
+        "recall@5@0.5": float((top5[dated] >= CONTAINMENT_LOOSE).mean()) if dated.any() else 0.0,
+        "recall@1@0.9_of_possible": (
+            float((top1[dated & possible] >= CONTAINMENT_TIGHT).mean())
+            if (dated & possible).any() else 0.0),
+        "refusal": refusal,
+        "threshold": float(threshold) if threshold is not None else float("nan"),
+        "median_top1_containment": float(np.median(top1[dated])) if dated.any() else 0.0,
+        **cuts_out,
     }
 
 
@@ -325,12 +504,20 @@ def cmd_train(args: argparse.Namespace) -> int:
     crops, containment_all, photo_of = payload["crops"], payload["containment"], payload["photo"]
     images, years = payload["image"], payload["year"]
     kinds = payload["kind"] if "kind" in payload else np.asarray([""] * len(images))
+    # Caches built before the refusal class existed carry neither a fold key nor a label.
+    group_of_photo = (payload["group"] if "group" in payload
+                      else np.asarray([listing_id(image) for image in images]))
+    label = (payload["label"] if "label" in payload
+             else np.ones(len(images), dtype=np.int8)).astype(np.int8)
     wanted = {kind.strip().lower() for kind in args.kinds.split(",") if kind.strip()}
     positive = containment_all >= args.positive
 
-    fold_of_photo = grouped_folds(years, images, max(args.folds, 1))
+    fold_of_photo = fold_of_groups(group_of_photo, years, max(args.folds, 1))
     groups = {int(photo): np.flatnonzero(photo_of == photo) for photo in np.unique(photo_of)}
-    kept = [photo for photo in groups if str(kinds[photo]).lower() in wanted]
+    # A dateless frame has no kind of its own and must never be dropped by --kinds, or the cache
+    # would look balanced while the model still had never seen a negative.
+    kept = [photo for photo in groups
+            if label[photo] == 0 or str(kinds[photo]).lower() in wanted]
     dropped = len(groups) - len(kept)
     groups = {photo: groups[photo] for photo in kept}
     possible = {photo: bool(positive[rows].any()) for photo, rows in groups.items()}
@@ -339,14 +526,20 @@ def cmd_train(args: argparse.Namespace) -> int:
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    feasible = sum(possible.values())
+    # The ceiling is a property of the dated photos: a dateless frame never has a positive window,
+    # and counting it as a miss would report a low ceiling that says nothing about the sweep.
+    dated = [photo for photo in groups if label[photo] == 1]
+    feasible = sum(1 for photo in dated if possible[photo])
     kept_windows = int(sum(len(rows) for rows in groups.values()))
     kept_positives = int(sum(int(positive[rows].sum()) for rows in groups.values()))
-    print(f"{kept_windows} windows, {len(groups)} photos ({dropped} dropped by --kinds), "
+    without_date = len(groups) - len(dated)
+    ceiling = 100.0 * feasible / len(dated) if dated else 0.0
+    print(f"{kept_windows} windows, {len(groups)} photos ({dropped} dropped by --kinds): "
+          f"{len(dated)} with a date, {without_date} without; "
           f"{kept_positives} positives (containment >= {args.positive}), "
-          f"{len(groups) - feasible} photos with no positive window "
-          f"(ceiling {100.0 * feasible / len(groups):.1f}%), device {device}", flush=True)
+          f"ceiling {ceiling:.1f}% of the dated photos, device {device}", flush=True)
 
+    cut_values = tuple(float(part) for part in args.cuts.split(",") if part.strip())
     results = []
     # `--folds 0` trains only the deployable model, without spending time on evaluation.
     for fold in range(args.folds if args.folds >= 2 else 0):
@@ -369,16 +562,30 @@ def cmd_train(args: argparse.Namespace) -> int:
         model = fit(train_crops, train_positive, train_photo_ids, args, device,
                     args.seed + fold)
 
-        metrics = evaluate(model, val_crops, val_photo_ids, val_containment, device)
+        # The refusal cut comes from the training negatives only: a cut fitted on the validation
+        # negatives would answer the question with the answer.
+        # label is per photo; train_idx indexes crops
+        train_dateless = label[photo_of[train_idx]] == 0
+        threshold = None
+        if train_dateless.any():
+            train_scores = score_windows(model, train_crops[train_dateless], device)
+            tops = top_per_photo(train_scores, train_photo_ids[train_dateless])
+            threshold = float(np.percentile(tops, args.refusal_percentile))
+
+        # val_photo_ids were renumbered 0..n-1 in val_photos order, so the label vector has to be
+        # renumbered the same way
+        metrics = evaluate(model, val_crops, val_photo_ids, val_containment, device,
+                           label=label[val_photos], threshold=threshold, cuts=cut_values)
         metrics["fold"] = fold
         metrics["train_photos"] = float(len(train_photos))
         results.append(metrics)
         print(f"fold {fold}: photos {int(metrics['photos'])} "
-              f"(possible {int(metrics['photos_possible'])})  "
+              f"(possible {int(metrics['photos_possible'])}, dateless "
+              f"{int(metrics['photos_without_date'])})  "
               f"r@1@0.9 {metrics['recall@1@0.9']:.3f}  r@1@0.5 {metrics['recall@1@0.5']:.3f}  "
               f"r@5@0.9 {metrics['recall@5@0.9']:.3f}  r@1@0.9|pos "
               f"{metrics['recall@1@0.9_of_possible']:.3f}  random {metrics['random@0.9']:.3f}  "
-              f"median containment {metrics['median_top1_containment']:.3f}", flush=True)
+              f"refusal {metrics['refusal']:.3f} @ {metrics['threshold']:.3f}", flush=True)
 
     if args.save_model:
         all_photos = list(groups)
@@ -408,8 +615,10 @@ def cmd_train(args: argparse.Namespace) -> int:
             return 1
         return 0
     keys = ["random@0.9", "recall@1@0.9", "recall@1@0.5", "recall@5@0.9", "recall@5@0.5",
-            "recall@1@0.9_of_possible", "median_top1_containment"]
-    pooled = {key: float(np.mean([row[key] for row in results])) for key in keys}
+            "recall@1@0.9_of_possible", "refusal", "median_top1_containment"]
+    keys += [f"recall_onecut@{cut:g}" for cut in cut_values]
+    keys += [f"refusal_onecut@{cut:g}" for cut in cut_values]
+    pooled = {key: float(np.nanmean([row[key] for row in results])) for key in keys}
     pooled_std = {key: float(np.std([row[key] for row in results])) for key in keys}
     print("\npooled: " + "  ".join(
         f"{key} {pooled[key]:.3f}+-{pooled_std[key]:.3f}" for key in keys))
@@ -485,7 +694,7 @@ def cmd_export(args: argparse.Namespace) -> int:
             "activation": "sigmoid, p(whole year inside this window)",
         },
         "sweep": payload["sweep"],
-        "threshold": VERDICT_THRESHOLD,
+        "threshold": args.threshold,
         "trained_on": {"kinds": "engraved", "containment": payload["positive"],
                        "epochs": payload["epochs"]},
         "parity_max_abs_diff": diff,
@@ -506,6 +715,14 @@ def build_parser() -> argparse.ArgumentParser:
     cache.add_argument("--max-coins", type=int, default=2)
     cache.add_argument("--kinds", default="engraved",
                        help="comma-separated kinds to keep; slabs are out of scope for now")
+    cache.add_argument("--negatives", default="data/nodate/labels.csv",
+                       help="frames with no date and hard windows, \"\" to build positives only")
+    cache.add_argument("--scorer", default="onnx/window_scorer.onnx",
+                       help="shipped ranker: which windows of a dateless frame to keep")
+    cache.add_argument("--negative-top", type=int, default=8,
+                       help="windows per dateless frame the shipped ranker scores highest")
+    cache.add_argument("--negative-random", type=int, default=8,
+                       help="plus this many random windows, so a frame is not only its hardest")
     cache.set_defaults(func=cmd_cache)
 
     train = subparsers.add_parser("train", help="train the window ranker on grouped folds")
@@ -524,6 +741,10 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--device", default="cuda")
     train.add_argument("--kinds", default="engraved",
                        help="comma-separated kinds to keep; slabs are out of scope for now")
+    train.add_argument("--cuts", default="",
+                       help="comma-separated logit cuts to report recall/refusal at, e.g. 1,2,3")
+    train.add_argument("--refusal-percentile", type=float, default=99.0,
+                       help="percentile of the training negatives' best scores = the cut")
     train.add_argument("--out", default="data/annotations/window_scorer.json")
     train.add_argument("--save-model", default="data/annotations/window_scorer.pt",
                        help="where to write the model trained on all photos, \"\" to skip")
@@ -533,6 +754,8 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--model", default="data/annotations/window_scorer.pt")
     export.add_argument("--onnx", default="onnx/window_scorer.onnx")
     export.add_argument("--meta", default="onnx/window_scorer.json")
+    export.add_argument("--threshold", type=float, default=VERDICT_THRESHOLD,
+                       help="probability above which a window means \"there is a date\"")
     export.set_defaults(func=cmd_export)
     return parser
 

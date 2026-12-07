@@ -9,6 +9,7 @@ The detector's crops are restricted to the photos already in the arc cache so th
 the same 1637 photos and every earlier number remains comparable.
 """
 
+import argparse
 import csv
 import sys
 from pathlib import Path
@@ -23,7 +24,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from date_detector import DateDetector as TrainedDetector  # noqa: E402
 
-from coinvision.date_detector import CANVAS, decode  # noqa: E402
+from coinvision.date_detector import CANVAS, decode, to_canvas  # noqa: E402
 
 CROP = (160, 80)
 TOP_K = 3
@@ -68,15 +69,33 @@ def containment(affine, points):
     return float(((u >= 0) & (u <= CROP[0]) & (v >= 0) & (v <= CROP[1])).mean())
 
 
-def main() -> int:
-    arc = np.load(ARK, allow_pickle=False)
-    order = {str(name): index for index, name in enumerate(arc["image"])}
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Merge the detector's crops into the arc-window cache"
+    )
+    parser.add_argument("--ark", default=str(ARK), help="arc-window cache to extend")
+    parser.add_argument("--out", default=str(OUT))
+    args = parser.parse_args(argv)
+
+    arc = np.load(args.ark, allow_pickle=False)
+    names = [str(name) for name in arc["image"]]
+    order = {name: index for index, name in enumerate(names)}
+    # Caches that carry the refusal class know which entries are not whole photos.
+    origin = (arc["origin"] if "origin" in arc.files
+              else np.asarray(["photo"] * len(names)))
 
     cache = np.load(ROOT / "data/annotations/date_detector_cache.npz", allow_pickle=False)
+    canvas_of = {str(name): index for index, name in enumerate(cache["image"])}
+    # One read of the 859 MB canvas array: indexing the NpzFile inside the loop re-reads the whole
+    # member from disk every time, which turns a five-minute pass into an hour of I/O.
+    canvas_store = cache["images"]
     check = torch.load(DETECTOR, map_location="cpu", weights_only=False)
     detector = TrainedDetector()
     detector.load_state_dict(check["state"])
     detector.eval()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    detector.to(device)
+    print(f"{len(names)} photos in the arc cache, device {device}", flush=True)
 
     truth, kinds = {}, {}
     for row in csv.DictReader(open(ROOT / "data/annotations/date_boxes.csv", encoding="utf-8")):
@@ -89,36 +108,61 @@ def main() -> int:
         kinds.setdefault(name, (row.get("kind") or "").strip().lower())
 
     crops, overlaps, photo_of = [], [], []
-    for start in range(0, len(cache["image"]), 8):
-        batch = list(range(start, min(start + 8, len(cache["image"]))))
-        pixels = torch.from_numpy(cache["images"][batch].astype(np.float32) / 255.0)
+
+    pending: list[str] = []
+    pending_canvas: list[np.ndarray] = []
+
+    def flush() -> None:
+        """Run the detector on the canvases gathered so far and keep the quads it proposes."""
+        if not pending:
+            return
+        pixels = torch.from_numpy(np.stack(pending_canvas).astype(np.float32) / 255.0).to(device)
         with torch.no_grad():
-            output = detector(pixels.permute(0, 3, 1, 2)).numpy()
-        for offset, index in enumerate(batch):
-            name = str(cache["image"][index])
-            photo = order.get(name)
-            if photo is None or kinds.get(name, "") != "engraved":
-                continue
-            path = ROOT / name
-            if not path.is_file():
-                continue
-            quads = decode(output[offset], top_k=TOP_K, expand=EXPAND)
-            if not quads:
-                continue
-            with Image.open(path) as handle:
+            output = detector(pixels.permute(0, 3, 1, 2)).cpu().numpy()
+        for offset, name in enumerate(pending):
+            with Image.open(ROOT / name) as handle:
                 image = handle.convert("RGB")
             width, height = image.size
             scale = min(CANVAS[0] / width, CANVAS[1] / height)
             ox = (CANVAS[0] - max(1, int(round(width * scale)))) // 2
             oy = (CANVAS[1] - max(1, int(round(height * scale)))) // 2
-            for canvas_quad in quads:
+            for canvas_quad in decode(output[offset], top_k=TOP_K, expand=EXPAND):
                 quad = (canvas_quad - np.array([ox, oy])) / scale
                 crops.append(np.asarray(quad_crop(image, quad), dtype=np.uint8))
-                affine = quad_affine(quad)
-                overlaps.append(max(containment(affine, quad_samples(q)) for q in truth[name]))
-                photo_of.append(photo)
-        if (start // 8) % 40 == 0:
-            print(f"[{min(start + 8, len(cache['image']))}/{len(cache['image'])}]", flush=True)
+                if name in truth:
+                    affine = quad_affine(quad)
+                    overlaps.append(
+                        max(containment(affine, quad_samples(q)) for q in truth[name]))
+                else:
+                    # a frame with no date: every candidate it proposes is wrong by construction
+                    overlaps.append(0.0)
+                photo_of.append(order[name])
+        pending.clear()
+        pending_canvas.clear()
+
+    for number, name in enumerate(names, start=1):
+        if str(origin[order[name]]) == "hard_window":
+            continue  # already a 160x80 crop, not a photo the detector can look at
+        if name in truth and kinds.get(name, "") != "engraved":
+            continue
+        path = ROOT / name
+        if not path.is_file():
+            continue
+        index = canvas_of.get(name)
+        if index is not None:
+            pending.append(name)
+            pending_canvas.append(canvas_store[index])
+        else:
+            # not in the detector cache - a refusal frame; letterbox it exactly as the cache did
+            with Image.open(path) as handle:
+                canvas, _scale, _ox, _oy = to_canvas(handle.convert("RGB"))
+            pending.append(name)
+            pending_canvas.append(canvas)
+        if len(pending) >= 16:
+            flush()
+        if number % 200 == 0:
+            print(f"[{number}/{len(names)}] {len(crops)} detector crops", flush=True)
+    flush()
 
     added_crops = np.stack(crops)
     added_photo = np.asarray(photo_of, dtype=np.int32)
@@ -127,14 +171,16 @@ def main() -> int:
     merged_containment = np.concatenate([arc["containment"], added_containment])
     merged_photo = np.concatenate([arc["photo"], added_photo])
 
+    extra = {key: arc[key] for key in ("group", "label", "origin") if key in arc.files}
     np.savez(
-        OUT,
+        Path(args.out),
         crops=merged_crops,
         containment=merged_containment,
         photo=merged_photo,
         image=arc["image"],
         year=arc["year"],
         kind=arc["kind"],
+        **extra,
     )
     per_photo = merged_crops.shape[0] / len(arc["image"])
     positives = int((merged_containment >= 0.9).sum())
@@ -148,7 +194,7 @@ def main() -> int:
         f"позитивов {positives} ({positives / merged_crops.shape[0]:.3f}), "
         f"из них детекторных {detector_positives}"
     )
-    print(f"-> {OUT}")
+    print(f"-> {args.out}")
     return 0
 
 

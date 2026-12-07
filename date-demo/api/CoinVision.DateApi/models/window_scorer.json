@@ -12,7 +12,7 @@
       1.0
     ],
     "channel_order": "RGB",
-    "resize": "affine upright crop of the window, bilinear, no margin"
+    "resize": "affine upright crop of the window, bicubic, no margin"
   },
   "output": {
     "name": "logits",
@@ -35,11 +35,11 @@
       ]
     ]
   },
-  "threshold": 0.1,
+  "threshold": 0.9,
   "trained_on": {
     "kinds": "engraved",
     "containment": 0.9,
-    "epochs": 40
+    "epochs": 20
   },
-  "parity_max_abs_diff": 1.9073486328125e-06
+  "parity_max_abs_diff": 9.5367431640625e-07
 }
