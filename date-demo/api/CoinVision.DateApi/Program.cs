@@ -32,9 +32,11 @@ app.UseStaticFiles();
 app.MapGet("/api/health", () => Results.Ok(new { status = "ok", time = DateTime.UtcNow }));
 
 app.MapGet("/api/info", (WindowScorer scorer) => Results.Ok(new InfoResponse(
-    "one ranker over two sources: 110 deg arc windows (bands 0.30-1.10 + 0.60-1.25) and the detector's year quads; "
-        + "1637 photos, 5-fold recall@1 0.971+-0.017 inside the window cache, 0.927 end-to-end, threshold from metadata; "
-        + "a reader trained on the detector's crops then reads the digits (0.987 with no oracle)",
+    "один ранкер на два источника: кольцевые окна 110° (полосы 0.30–1.10 и 0.60–1.25) и квады детектора года; "
+        + "обучен на 1637 фото с датой и 5256 кадрах без даты, recall@1 0.980 ± 0.004 по 5 фолдам, "
+        + "0.983 кадров без даты отвергается, порог берётся из метаданных модели; "
+        + "затем читатель, обученный на кропах детектора, читает четыре цифры (0.987 без оракула) — "
+        + "и только если дата найдена",
     scorer.Width,
     scorer.Height,
     scorer.Meta.ArcDegrees,

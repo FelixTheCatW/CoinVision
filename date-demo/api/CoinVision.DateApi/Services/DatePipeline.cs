@@ -140,7 +140,11 @@ public sealed class DatePipeline(Localizer localizer, WindowScorer scorer, DateD
             string? readerCropPng = null;
             IReadOnlyList<double>? yearDigits = null;
             var readMs = 0.0;
-            if (readerIndex >= 0)
+            // No date found means there is nothing to read: the reader is trained on frames that do
+            // carry a year and names digits wherever it is pointed, so on a refused frame it can only
+            // invent one. The crop is kept for the picture, the reading is not attempted.
+            var readerUsed = hasDate && readerIndex >= 0;
+            if (readerUsed)
             {
                 watch.Restart();
                 using var readCrop = Localizer.CropWindow(
@@ -174,7 +178,7 @@ public sealed class DatePipeline(Localizer localizer, WindowScorer scorer, DateD
                               Math.Round(cropMs, 2), Math.Round(scoreMs, 2),
                               Math.Round(readMs, 2),
                               Math.Round(total.Elapsed.TotalMilliseconds, 2)),
-                year, yearConfidence, readerCropPng, yearDigits, readerIndex >= 0);
+                year, yearConfidence, readerCropPng, yearDigits, readerUsed);
         }
         finally
         {
@@ -454,31 +458,6 @@ public sealed class DatePipeline(Localizer localizer, WindowScorer scorer, DateD
             canvas.DrawText($"{rank + 1}  {scores[index]:F3}  {origin}  {size}",
                             left + 24f, y, font, row);
         }
-    }
-
-    /// <summary>A caption on a dark pill, because white text on a bright coin disappears.</summary>
-    private static void DrawLabel(SKCanvas canvas, string value, float x, float y, SKFont font,
-                                  bool strong, SKColor? tint = null)
-    {
-        var width = font.MeasureText(value);
-        using var background = new SKPaint
-        {
-            Color = strong ? new SKColor(60, 0, 55, 225) : new SKColor(0, 0, 0, 175),
-            IsAntialias = true,
-        };
-        using var stroke = new SKPaint
-        {
-            Style = SKPaintStyle.Stroke,
-            StrokeWidth = strong ? 1.5f : 1f,
-            Color = tint ?? new SKColor(255, 70, 220, strong ? (byte)235 : (byte)140),
-            IsAntialias = true,
-        };
-        var rect = new SKRect(x - 4, y - 13, x + width + 4, y + 4);
-        canvas.DrawRoundRect(rect, 4, 4, background);
-        canvas.DrawRoundRect(rect, 4, 4, stroke);
-
-        using var text = new SKPaint { Color = tint ?? SKColors.White, IsAntialias = true };
-        canvas.DrawText(value, x, y, font, text);
     }
 
     private static void DrawQuad(SKCanvas canvas, Window window, double scale, SKPaint paint)

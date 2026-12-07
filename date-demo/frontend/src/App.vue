@@ -162,7 +162,7 @@ onUnmounted(() => {
 
       <section class="panel">
         <h2>Год на монете</h2>
-        <div v-if="result.year" class="year">
+        <div v-if="result.year && result.hasDate" class="year">
           <div>
             <div class="digits">{{ result.year }}</div>
             <div class="sub">
@@ -177,6 +177,10 @@ onUnmounted(() => {
           </div>
           <img v-if="result.readerCropPng" :src="readerSrc(result)" alt="что прочитал читатель" />
         </div>
+        <p v-else-if="!result.hasDate" class="muted">
+          даты нет: лучший кадр набрал {{ Math.round(result.bestScore * 100) }}% против порога
+          {{ Math.round(result.threshold * 100) }}%. Год не читался — читать нечего.
+        </p>
         <p v-else class="muted">
           детектор не предложил квад — читать нечего, это фото остаётся за кадровым читателем
         </p>
