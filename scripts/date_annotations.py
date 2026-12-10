@@ -16,8 +16,8 @@ corners follow clockwise - `x2,y2` top-right, `x3,y3` bottom-right, `x4,y4` bott
 is taken literally - it is never squared off from a diagonal, so a box that follows the curve of
 the digits keeps its skew - and `x1,y1 -> x2,y2` is the text baseline the review crop is resampled
 along. Round text has no geometric "up" - on the lower half of a coin the letters' tops face the
-centre - so the convention is the reader's, not the rim's. `img-explorer/` copies exactly this
-click order to the clipboard as `x1,y1,x2,y2,x3,y3,x4,y4`.
+centre - so the convention is the reader's, not the rim's. `boxes-explorer/` copies exactly this
+click order to the clipboard as `x1,y1,x2,y2,x3,y3,x4,y4` and writes it into the row.
 
     uv run python scripts/date_annotations.py template --out data/annotations/date_boxes.csv
     uv run python scripts/date_annotations.py sheets --count 300 --seed 42
