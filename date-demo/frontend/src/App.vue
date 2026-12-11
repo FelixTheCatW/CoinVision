@@ -114,7 +114,7 @@ onUnmounted(() => {
 <template>
   <div class="wrap">
     <header>
-      <h1>CoinVision — есть ли на монете дата</h1>
+      <h1>CoinVision — дата на монете</h1>
       <p>
         Загрузите фотографию монеты. Сервис находит круги монет, размечает кольцо на окна,
         скорер выбирает окно, в котором год помещается целиком, и отдаёт его кроп.
@@ -139,7 +139,7 @@ onUnmounted(() => {
     <div v-if="error" class="error">{{ error }}</div>
 
     <div v-if="info" class="chips">
-      <span class="chip mono">{{ info.model }}</span>
+      <!-- <span class="chip mono">{{ info.model }}</span> -->
       <span class="chip mono">кроп {{ info.cropWidth }}×{{ info.cropHeight }}</span>
       <span class="chip mono">дуга {{ info.arcDegrees }}° / шаг {{ info.stepDegrees }}°</span>
       <span class="chip mono">полосы {{ info.bands.map((b) => b.join('–')).join(', ') }}</span>
@@ -159,7 +159,24 @@ onUnmounted(() => {
           <span class="chip">{{ result.width }}×{{ result.height }}</span>
         </div>
       </section>
+      <section class="panel">
+        <h2>Вердикт</h2>
+        <div class="verdict" :class="verdictClass">
+          <span class="dot"></span>
+          <div>
+            <div class="title">{{ verdictText }}</div>
+            <div class="sub">
+              p = {{ result.bestScore.toFixed(3) }} при пороге {{ result.threshold }}
+            </div>
+          </div>
+        </div>
 
+        <h2>Вырезанная область</h2>
+        <div class="crop">
+          <img v-if="result.cropPng" :src="cropSrc(result)" alt="вырезанная область" />
+          <p v-else class="muted">окно не найдено — монета не детектирована</p>
+        </div>
+      </section>
       <section class="panel">
         <h2>Год на монете</h2>
         <div v-if="result.year && result.hasDate" class="year">
@@ -184,24 +201,8 @@ onUnmounted(() => {
         <p v-else class="muted">
           детектор не предложил квад — читать нечего, это фото остаётся за кадровым читателем
         </p>
-
-        <h2>Вердикт</h2>
-        <div class="verdict" :class="verdictClass">
-          <span class="dot"></span>
-          <div>
-            <div class="title">{{ verdictText }}</div>
-            <div class="sub">
-              p = {{ result.bestScore.toFixed(3) }} при пороге {{ result.threshold }}
-            </div>
-          </div>
-        </div>
-
-        <h2>Вырезанная область</h2>
-        <div class="crop">
-          <img v-if="result.cropPng" :src="cropSrc(result)" alt="вырезанная область" />
-          <p v-else class="muted">окно не найдено — монета не детектирована</p>
-        </div>
       </section>
+
 
       <section class="panel">
         <h2>Технические показатели</h2>
