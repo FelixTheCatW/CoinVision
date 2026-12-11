@@ -1,17 +1,20 @@
 """Assemble the demo archive that goes to the customer.
 
+The archive carries the sources, not a compiled binary: the customer runs
+`dotnet run` once on his own machine, so one and the same folder works on
+Windows, Linux and macOS and nobody has to guess the customer's OS. The models
+and the already built page ride along, so the demo needs neither Node nor npm.
+
 Everything that leaves this repository is built here, in one command: the
-self-contained publish of the ASP.NET service (no .NET on the customer's
-machine), the C# and Vue sources next to it, the demo photos named by the
-answer they must produce, the README and the launch note. The archive is then
-unpacked into a temporary folder and every demo photo is sent to the unpacked
-build over HTTP, so a packaging mistake cannot reach the customer unnoticed.
+sources, the models, the demo photos named by the answer they must produce, the
+README and the launch note. The archive is then unpacked into a temporary
+folder, compiled there from scratch and every demo photo is sent to that build
+over HTTP, so a packaging mistake cannot reach the customer unnoticed.
 
 Usage:
 
-    uv run python scripts/package_demo.py                  # publish, pack, verify
-    uv run python scripts/package_demo.py --skip-publish   # reuse bin/.../publish
-    uv run python scripts/package_demo.py --no-verify      # pack only
+    uv run python scripts/package_demo.py                 # pack and verify
+    uv run python scripts/package_demo.py --no-verify     # pack only
     uv run python scripts/package_demo.py --out D:/study/coinvision-demo.zip
 
 The photo set and the answers it must produce live in date-demo/demo-photos.tsv,
@@ -42,16 +45,16 @@ REPO = Path(__file__).resolve().parents[1]
 DEMO = REPO / "date-demo"
 API = DEMO / "api" / "CoinVision.DateApi"
 FRONTEND = DEMO / "frontend"
-PUBLISH = API / "bin" / "Release" / "net10.0" / "win-x64" / "publish"
 PHOTOS_TSV = DEMO / "demo-photos.tsv"
 LAUNCH_NOTE = DEMO / "ЗАПУСК.txt"
 PACKAGE_NAME = "CoinVision-date-demo"
-RUNTIME = "win-x64"
+# Where the project sits inside the archive; the launch note tells the customer to cd here.
+PROJECT_IN_PACKAGE = Path("api") / "CoinVision.DateApi"
+# Restore plus compile on a cold NuGet cache has to fit a slow laptop.
+BUILD_TIMEOUT = 900.0
 
 # The 5 x 44 MB reader models are gitignored; the demo cannot answer without them.
 READER_MODELS = ["reading_reader.json"] + [f"reading_reader_{fold}.onnx" for fold in range(5)]
-# Debug symbols and import libraries: a third of the file count, none of the function.
-TRIMMED_SUFFIXES = {".pdb", ".lib"}
 
 
 @dataclass(frozen=True)
@@ -72,8 +75,10 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
-def run(command: list[str], workdir: Path) -> str:
-    result = subprocess.run(command, cwd=workdir, capture_output=True, text=True, encoding="utf-8")
+def run(command: list[str], workdir: Path, timeout: float = 300.0) -> str:
+    result = subprocess.run(
+        command, cwd=workdir, capture_output=True, text=True, encoding="utf-8", timeout=timeout
+    )
     if result.returncode != 0:
         log(result.stdout)
         log(result.stderr)
@@ -114,48 +119,30 @@ def check_models() -> None:
         )
 
 
-def publish() -> None:
-    log("[1/5] dotnet publish (self-contained, win-x64)")
-    started = time.monotonic()
-    output = run(
-        ["dotnet", "publish", "-c", "Release", "-r", RUNTIME, "--self-contained", "--nologo"],
-        API,
-    )
-    warnings = sum(1 for line in output.splitlines() if ": warning " in line)
-    log(f"      {time.monotonic() - started:.0f} s, {warnings} warning(s), -> {PUBLISH}")
-    if warnings:
-        for line in output.splitlines():
-            if ": warning " in line:
-                log("      " + line.strip())
-
-
-def copy_tree(source: Path, target: Path, ignore: tuple[str, ...], skip_onnx: bool = False) -> None:
+def copy_tree(
+    source: Path, target: Path, ignore: tuple[str, ...], ignore_suffixes: tuple[str, ...] = ()
+) -> None:
     def ignore_entries(directory: str, names: list[str]) -> set[str]:
-        dropped = set()
-        for name in names:
-            path = Path(directory) / name
-            if name in ignore:
-                dropped.add(name)
-            elif skip_onnx and path.suffix == ".onnx":
-                dropped.add(name)
-        return dropped
+        return {
+            name
+            for name in names
+            if name in ignore or any(name.endswith(suffix) for suffix in ignore_suffixes)
+        }
 
     shutil.copytree(source, target, ignore=ignore_entries)
 
 
-def trim(publish_dir: Path) -> None:
-    for path in publish_dir.rglob("*"):
-        if path.is_file() and path.suffix in TRIMMED_SUFFIXES:
-            path.unlink()
-
-
 def stage(root: Path, photos: list[DemoPhoto]) -> None:
-    log("[2/5] staging the package tree")
-    app = root / "app"
-    copy_tree(PUBLISH, app, ignore=())
-    trim(app)
-    copy_tree(API, root / "src" / "api", ignore=("bin", "obj"), skip_onnx=True)
-    copy_tree(FRONTEND, root / "src" / "frontend", ignore=("node_modules",))
+    log("[1/5] staging the package tree")
+    # bin and obj are build output; the .onnx files stay, the project cannot answer without them.
+    # .idea and *.DotSettings.user are the editor's business, not the customer's.
+    copy_tree(
+        API,
+        root / PROJECT_IN_PACKAGE,
+        ignore=("bin", "obj", ".idea", ".vs"),
+        ignore_suffixes=(".DotSettings.user",),
+    )
+    copy_tree(FRONTEND, root / "frontend", ignore=("node_modules", "dist"))
     for photo in photos:
         target = root / "demo-photos" / photo.name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -170,13 +157,16 @@ def stage(root: Path, photos: list[DemoPhoto]) -> None:
         "",
         f"собран   {datetime.now():%Y-%m-%d %H:%M}",
         f"коммит   {description}{' (рабочая копия изменена)' if dirty else ''}",
-        f"сборка   self-contained {RUNTIME}, .NET ставить не нужно",
+        "поставка исходники: собирается на вашей машине, нужен .NET 10 SDK и dotnet run",
         "",
         "Как запустить и что смотреть — ЗАПУСК.txt. Ответы на каждое демо-фото",
         "перечислены в его имени: dated_<год> / no_date_<почему>.",
     ]
     (root / "PACKAGE.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    log(f"      app {_human(du(app))}, src {_human(du(root / 'src'))}, {len(photos)} photo(s)")
+    log(
+        f"      api {_human(du(root / PROJECT_IN_PACKAGE))}, "
+        f"frontend {_human(du(root / 'frontend'))}, {len(photos)} photo(s)"
+    )
 
 
 def du(path: Path) -> int:
@@ -203,7 +193,7 @@ def find_7z() -> str | None:
 
 
 def make_archive(root: Path, target: Path) -> str:
-    log(f"[3/5] archiving -> {target}")
+    log(f"[2/5] archiving -> {target}")
     started = time.monotonic()
     target.unlink(missing_ok=True)
     seven = find_7z()
@@ -248,7 +238,7 @@ def post_photo(url: str, path: Path, timeout: float) -> dict:
         return dict(json.loads(response.read().decode("utf-8")))
 
 
-def wait_for_health(base: str, seconds: float = 90.0) -> bool:
+def wait_for_health(base: str, seconds: float = 120.0) -> bool:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
@@ -260,27 +250,51 @@ def wait_for_health(base: str, seconds: float = 90.0) -> bool:
     return False
 
 
+def build(project: Path) -> Path:
+    """Compile the unpacked project the way the customer will, and return the assembly."""
+    log("[4/5] dotnet build of the unpacked sources (the customer's first run)")
+    started = time.monotonic()
+    output = run(["dotnet", "build", "-c", "Release", "--nologo"], project, BUILD_TIMEOUT)
+    warnings = [line.strip() for line in output.splitlines() if ": warning " in line]
+    log(f"      {time.monotonic() - started:.0f} s, {len(warnings)} warning(s)")
+    for line in warnings:
+        log("      " + line)
+    built = sorted((project / "bin" / "Release").glob("*/CoinVision.DateApi.dll"))
+    if not built:
+        raise SystemExit("dotnet build produced no CoinVision.DateApi.dll")
+    return built[-1]
+
+
 def verify(archive: Path, photos: list[DemoPhoto]) -> None:
-    log("[4/5] unpacking the archive into a temporary folder and asking it")
+    log("[3/5] unpacking the archive into a temporary folder and asking it")
     workdir = Path(tempfile.mkdtemp(prefix="coinvision-verify-"))
     process = None
     try:
         with zipfile.ZipFile(archive) as unpacked:
             unpacked.extractall(workdir)
         root = workdir / PACKAGE_NAME
-        app = root / "app"
-        if not (app / "CoinVision.DateApi.exe").exists():
-            raise SystemExit("the archive carries no app/CoinVision.DateApi.exe")
+        project = root / PROJECT_IN_PACKAGE
+        if not (project / "CoinVision.DateApi.csproj").exists():
+            raise SystemExit(
+                f"the archive carries no {PROJECT_IN_PACKAGE}/CoinVision.DateApi.csproj"
+            )
+        if not list((project / "models").glob("reading_reader_*.onnx")):
+            raise SystemExit("the archive carries no reader models in the project's models/")
+        if not (project / "wwwroot" / "index.html").exists():
+            raise SystemExit("the archive carries no built page in the project's wwwroot/")
+
+        dll = build(project)
         port = free_port()
         base = f"http://127.0.0.1:{port}"
-        process = subprocess.Popen(  # noqa: S603 - fixed argv, our own binary
-            [str(app / "CoinVision.DateApi.exe"), "--urls", base],
-            cwd=app,
+        # The assembly is one process; `dotnet run` would leave the app behind as a child.
+        process = subprocess.Popen(  # noqa: S603 - fixed argv, our own build
+            ["dotnet", str(dll), "--urls", base],
+            cwd=project,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         if not wait_for_health(base):
-            raise SystemExit("the unpacked build did not answer /api/health within 90 s")
+            raise SystemExit("the unpacked build did not answer /api/health within 120 s")
 
         failures = 0
         for photo in photos:
@@ -324,9 +338,8 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument("--out", type=Path, default=None, help="archive path (default dist/)")
-    parser.add_argument("--skip-publish", action="store_true", help="reuse the last publish output")
     parser.add_argument(
-        "--no-verify", action="store_true", help="do not unpack and probe the archive"
+        "--no-verify", action="store_true", help="do not unpack, build and probe the archive"
     )
     args = parser.parse_args()
 
@@ -334,13 +347,6 @@ def main() -> None:
     photos = read_photos(PHOTOS_TSV)
     out = args.out or REPO / "dist" / f"coinvision-date-demo-{datetime.now():%Y-%m-%d}.zip"
     out.parent.mkdir(parents=True, exist_ok=True)
-
-    if args.skip_publish:
-        if not PUBLISH.exists():
-            raise SystemExit(f"no publish output at {PUBLISH}; drop --skip-publish")
-        log("[1/5] dotnet publish skipped, reusing the last output")
-    else:
-        publish()
 
     staging = Path(tempfile.mkdtemp(prefix="coinvision-pack-"))
     try:
@@ -354,7 +360,6 @@ def main() -> None:
     if not args.no_verify:
         verify(out, photos)
 
-    files = 0
     with zipfile.ZipFile(out) as archive:
         files = len(archive.infolist())
     log(f"[5/5] ready: {out}")
