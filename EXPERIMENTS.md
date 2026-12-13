@@ -340,6 +340,9 @@ ever rejected. The reason is the same one the previous section recorded: there i
 class, so the model has never seen a photo that should come back empty and it saturates near 1.0 on
 crops that hold a year.
 
+This is a historical state, not the current one: the refusal class that fixes it was trained and
+shipped afterwards - see "A verdict that can say no".
+
 Tried and rejected before paying for a retrain: on the 145 photos the sweep misses, the detector
 covers the year on 51, but the sweep-trained ranker scored those 51 crops above 0.1 only 3 times and
 was right on none. The crops were out of its distribution, not merely less preferred - which is why
@@ -475,10 +478,120 @@ files were built outside it). Parity against the checkpoints is 1.2e-06, and tor
 the same 200 crops digit for digit. The metadata keeps the classifier's convention: RGB in [0, 1],
 bilinear antialias resize to 448x224, ImageNet mean/std applied by the caller.
 
-What this does not solve: the refusal. The reader is trained on photos that all have a year, so it
-will still read digits off a frame that has none.
+What this does not solve on its own: the refusal. The reader is trained on photos that all have a
+year, so it will still read digits off a frame that has none - the ranker's verdict keeps that from
+happening, and the refusal class that makes the verdict trustworthy is the next section.
+
+## A verdict that can say no
+
+The ranker had no class for "there is a coin but no date", so its top score saturated near 1.0 on any
+crop of metal and the cut was decorative. The baseline was measured before anything was trained, on
+2000 frames built out of the annotated photos (`data/nodate/baseline.csv`, written by
+`scripts/nodate_set.py baseline`): the untouched pipeline answers "date yes" on **1500 of 1500**
+dateless frames at median p 0.999, while the 500 control frames - the same crop around the coin that
+does carry the date - stay at 100%. Refusal 0.000. The shipped 0.90 was not too low; there was
+nothing for it to reject.
+
+The corpus that fixes it is derived, not photographed (`scripts/nodate_set.py build`):
+
+| source | frames | what it is |
+|---|---|---|
+| `second_face` | 1518 | the other coin in a two-coin photo: a real coin, in a real photo, with no year in frame |
+| `control` | 1518 | the same crop around the **dated** coin - 100% must stay "yes" |
+| `degraded` | 1494 | the whole photo shrunk until the glyphs are ~8 px, and a ~14 px blurred variant |
+| `hard` | 2548 | crops the shipped ranker scores high with containment 0 - mined, not hand-picked |
+
+Three rules decide whether a refusal number means anything, and all three are in the code:
+
+- A synthetic negative is labelled by **what the shipped reader says**, not by how it was made: frames
+  shrunk until the glyphs are ~8 px were still read correctly on 40.6% of them, so those are hard
+  positives. `degraded` is labelled by construction (glyph height) and records the reader's answer as
+  a diagnostic.
+- Never derive "no date" by erasing or painting over the year. That produces smooth metal, which is
+  not the class that occurs - the real one is small, blurred or glared.
+- Cut the control frames. Without them the model learns "compact square frame = no date" and the cut
+  fires on real product photos.
+
+Training is the same recipe with the frames in the same cache, 5 folds, 20 epochs; a frame keeps its
+source photo's fold (the stored `group`, not `listing_id(filename)`), or the same coin sits in train
+and val and the number is fiction.
+
+| | before | after |
+|---|---|---|
+| dateless frames answered "yes" | 1500/1500 = 1.000 | 0.017 |
+| refusal (dateless frames answered "no") | 0.000 | **0.983 +- 0.004** |
+| recall@1@0.9, dated photos | 0.971 +- 0.017 | **0.980 +- 0.004** |
+| recall@5@0.9, dated photos | 0.998 | 0.998 |
+
+Pooled over five folds; per-fold figures in `data/annotations/window_scorer_refusal_e20.json`.
+
+The cut has to be one number, and that is the part that needed care. `--refusal-percentile` fits a cut
+per fold off the training negatives, and it is not portable: across the folds it landed 0.69 ... 0.96
+in probability, and a deployed model has one threshold. The served cut is therefore a single
+probability, **0.90**, picked off a curve measured with `train --cuts 0.5,1,2,3,4,5`, where recall
+means "right year AND the photo was accepted":
+
+| cut p | recall | refusal |
+|---|---|---|
+| 0.62 | 0.963 | 0.862 |
+| 0.73 | 0.957 | 0.890 |
+| 0.88 | 0.944 | 0.940 |
+| 0.95 | 0.927 | 0.968 |
+| 0.98 | 0.893 | 0.984 |
+
+(10 epochs; 20 epochs buys +0.8 pp recall for -0.5 pp refusal, which is why the shipped model carries
+0.90 and 20 epochs in its metadata.) The cut lives in the model metadata, not in code - three copies
+of `window_scorer.json` plus the default in `pipeline.py` - so changing it means replacing the JSON
+and restarting, no verdict code changes.
+
+What the verdict gates: once the ranker refuses a frame, the reader is not run at all. The reader only
+ever saw frames that carry a year and names four digits wherever it is pointed (a close-up obverse,
+score 0.124, still "read" 1836 at 0.21), and the read costs ~300-360 ms of a 0.7-1.1 s pass. On a
+refusal the response returns `year: null`, `yearDigits: null`, `readerCropPng: null`, and the page
+shows the score against the cut instead of a large number under the words "no date".
+
+## The crops the reader is trained on
+
+The script that built the reader's crops was never committed: `git log --all -S"reading_crops"` is
+empty and the procedure existed only as the paragraph in the section above. `scripts/reading_crops.py`
+now does it, and it is checked against the shipped set rather than trusted - `check` compares names,
+then pixels, then jitter strength.
+
+Per annotated photo it writes four 448x224 crops under one identical filename:
+
+| variant | what |
+|---|---|
+| v0 | the highest-ranked detector quad that holds >= 90% of the annotated year - the serving crop |
+| v1, v2 | that quad jittered: rotation +-5 degrees, scale 0.92-1.08, shift +-3% of its width, seeded per photo |
+| v3 | the annotated box itself, cut with the same aspect fitting |
+
+Details that are easy to get wrong and expensive to get wrong:
+
+- Every crop is `<stem>.jpg` whatever the source was - `.webp` in 1261 of 1643. The manifest is built
+  from these paths and `listing_id` groups by stem, so the four variants of a photo and every shot of
+  a listing land in one fold; train/val intersection by photo is 0 in all five folds.
+- The box is chosen by containment, not by rank: over the 1643 photos the usable quad was the detector's
+  second peak on 37 and the third on 11. Ranking is not containment.
+- 1657 annotated photos carry corners (every row that is not a slab and not empty); 14 of them yield
+  no detector quad holding the year, which leaves the 1643 in the set. A further 99 photos carry a
+  year with no usable corners - that is where the 114 slab rows live - and they stay out of the crop
+  reader's scope entirely: it was never trained on a year printed on a label.
+- A jitter that would push the year out of the crop is redrawn with half its magnitude instead of being
+  written: a crop holding three and a half digits teaches the reader to guess.
+
+Against the shipped set, on a 40-photo sample (`check`, exit 0): the four variants have the same 1643
+names each, no missing and no extra. v0 mean |difference| 1.1 grey levels, worst pixel 19; v3 0.8 and
+13 - i.e. the same geometry, the residual being JPEG re-encoding. Jitter strength, measured as mean
+|difference| to v0 of its own set, is 40 and 42 levels for the regenerated v1/v2 against 34 and 38 for
+the shipped ones: the same regime, slightly stronger.
+
+Both sets are named by the `image` column of `all.csv`, so the split and the training run are the same
+two commands either way. As a smoke test of the chain, two epochs on the regenerated set give 0.964
+last-digit accuracy on fold0's validation rows (macro F1 0.948, majority baseline 0.333); the shipped
+0.988 is these same crops at 20 epochs.
 
 ## Throughput notes
+
 
 | step | before | after |
 |---|---|---|
@@ -503,24 +616,56 @@ uv run coinvision ensemble --manifest data/manifests/folds5/fold0_val.csv \
   --checkpoint runs/cv5_combo/fold0/best.pt --checkpoint runs/cv5_combo_seed1/fold0/best.pt
 ```
 
-The date-localisation stage has its own chain:
+The date-localisation stage has its own chain, in dependency order:
 
 ```bash
-# ring-window ranker: cache the sweep over the annotated photos, train, export
-uv run python scripts/window_scorer.py cache --photos 1637
-uv run python scripts/window_scorer.py train --folds 5 --out data/annotations/window_scorer.json
-uv run python scripts/window_scorer.py export
+# 0. manifest and folds: image,year read from the filenames, whole listings never split
+uv run coinvision manifest data/source data/manifests/all.csv
+uv run coinvision split data/manifests/all.csv --folds 5 --out-dir data/manifests/folds5
 
-# detector: cache the letterboxed canvases, train, export
+# 1. detector: cache the letterboxed canvases, train, export
 uv run python scripts/date_detector.py cache
 uv run python scripts/date_detector.py train --folds 5 --epochs 25
-uv run python scripts/date_detector.py export
+uv run python scripts/date_detector.py export          # -> onnx/date_detector.onnx + .json
 
-# the shipped configuration is one ranker over both candidate types: merge the detector's crops
-# into the arc cache, then train the same way
-uv run python scripts/mix_detector_crops.py
-uv run python scripts/window_scorer.py train --cache data/annotations/windows_cache_mixed.npz   --folds 5 --out data/annotations/window_scorer_mixed.json
+# 2. the dateless corpus: frames, the baseline measurement, the reader's answers, mined windows
+uv run python scripts/nodate_set.py build    --out data/nodate
+uv run python scripts/nodate_set.py baseline --out data/nodate
+uv run python scripts/nodate_set.py read     --out data/nodate
+uv run python scripts/nodate_set.py hard     --out data/nodate
+uv run python scripts/nodate_set.py labels   --out data/nodate
+
+# 3. ranker, the shipped configuration: one model over arc windows and detector quads,
+#    with the refusal class trained in
+uv run python scripts/window_scorer.py cache --out data/annotations/windows_cache.npz
+uv run python scripts/mix_detector_crops.py                          # arc cache + detector crops
+uv run python scripts/window_scorer.py cache --negatives data/nodate/labels.csv \
+    --out data/annotations/windows_cache_mixed_refusal.npz
+uv run python scripts/window_scorer.py train \
+    --cache data/annotations/windows_cache_mixed_refusal.npz --folds 5 --epochs 20 \
+    --cuts 0.5,1,2,3,4,5 --save-model data/annotations/window_scorer_refusal.pt \
+    --out data/annotations/window_scorer_refusal_e20.json
+uv run python scripts/window_scorer.py export \
+    --model data/annotations/window_scorer_refusal.pt --threshold 0.9
+
+# 4. reader: crops from the detector quads, five folds, export
+uv run python scripts/reading_crops.py build --out data/reading_crops
+uv run coinvision split data/reading_crops/all.csv --folds 5 --out-dir data/manifests_reading/folds5
+for i in 0 1 2 3 4; do
+  uv run coinvision --config configs/reading_crops.toml train \
+    --train-manifest data/manifests_reading/folds5/fold${i}_train.csv \
+    --val-manifest data/manifests_reading/folds5/fold${i}_val.csv \
+    --out-dir runs/reading/fold${i}
+done
+uv run python scripts/export_reader.py \
+    --checkpoint runs/reading/fold0/best.pt runs/reading/fold1/best.pt \
+    --onnx-prefix onnx/reading_reader --meta onnx/reading_reader.json
 ```
+
+`data/reading_crops` is not in git either (6572 crops, 198 MB); `scripts/reading_crops.py check
+--out <a fresh build>` proves a regenerated set is the same one: the same 1643 names per variant,
+v0 and v3 within JPEG noise, the jitters in the same strength band.
+
 
 ## Open levers
 
@@ -531,11 +676,12 @@ uv run python scripts/window_scorer.py train --cache data/annotations/windows_ca
    refusal - see 4.
 3. **Seed averaging in reporting.** Two seeds differ by up to 2 pp on one fold, so a single run is not
    a measurement: report the mean of two seeds (~0.880 for the current recipe).
-4. **A negative class.** Now the top lever, and the detector made it worse rather than better: with
-   positives at 10.3% of candidates the ranker answers on 100% of photos and its score saturates at
-   1.000, so the threshold in the metadata no longer rejects anything. The five photos with no legible
-   date cannot teach "there is no date". A hundred real dateless photos would (erased ones would not:
-   a filled-in patch is a smooth-metal artifact, not the "illegible because small, blurred or glared"
-   class that actually occurs), and the cache would have to include photos with no positive window at
-   all so the model sees whole photos that should come back empty. Until then any serving layer needs
-   its own sanity gate for blank frames, which the ranker will happily call a date.
+4. **A negative class.** Done - see "A verdict that can say no": refusal 0.000 -> 0.983 +- 0.004 at
+   recall 0.980 +- 0.004, served at one cut of p 0.90 from the model metadata. What is still open is
+   the corpus itself: every negative in it is derived from a photo that has a year, and a hundred real
+   dateless photographs of the same coins would test the class where it actually has to hold. Erasing
+   or painting over a year does not count - that is smooth metal, not the small/blurred/glared class
+   that occurs.
+5. **Slabs.** 114 annotated photos carry the year on the label, outside the coin the detector looks
+   at. They are 6.5% of the set, the crop reader has no training crops for them at all, and the
+   whole-frame reader reads them at 0.368. A label proposal would be a separate stage, not a tweak.

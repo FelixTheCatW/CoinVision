@@ -6,12 +6,12 @@
 # (offset <= 0.11 of the half-width, 43 wins out of 43), so crops are cut from it and the recipe is
 # the project's own measured winner (configs/default.toml), unchanged.
 #
-# Crop coverage: 1665 annotated photos carry a year, of which those with a detector quad that holds
-# the year become training crops. Serving only needs the reader where the detector fired, which was
-# 78.5% of photos in the end-to-end measurement.
+# Crop coverage: 1657 annotated photos carry corners, 14 of them get no detector quad that holds the
+# year, which leaves 1643 photos and 6572 crops (four variants each). Serving only needs the reader
+# where the detector fired, which was 78.5% of photos in the end-to-end measurement.
 #
 # Fold manifests come from:
-#   uv run coinvision split --manifest data/manifests_reading/all.csv --folds 5 \
+#   uv run coinvision split data/reading_crops/all.csv --folds 5 \
 #       --out-dir data/manifests_reading/folds5
 # Variants of one photo sit in different directories under the same filename, so listing_id groups
 # them (and every shot of the listing) into a single fold instead of leaking jitters into val.
